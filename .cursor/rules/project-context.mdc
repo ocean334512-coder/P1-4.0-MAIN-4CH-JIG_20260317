@@ -1,0 +1,222 @@
+---
+description: Main Test Jig 4ch 프로젝트 컨텍스트 - ATmega2560 기반 4채널 테스트 지그 펌웨어
+globs:
+  - "**/*.c"
+  - "**/*.h"
+alwaysApply: true
+---
+
+# Main_Test_Jig_4ch 프로젝트 요약
+
+## 프로젝트 개요
+- **목적**: 4채널 제품 검사용 테스트 지그(Jig) 컨트롤러 펌웨어
+- **MCU**: ATmega2560 (16MHz, AVR)
+- **언어**: C (GNU C99)
+- **IDE/빌드**: Atmel Studio 7.0, AVR GCC 5.4.0
+- **디버거**: Atmel-ICE (JTAG)
+- **FW 버전**: 24.03.22 v1.0
+
+---
+
+## 디렉터리 구조
+
+```
+Main_Test_Jig_4ch/
+├── main.c              ← 진입점, 메인 루프, ISR(UART1_RX, TIMER3)
+├── task.c / task.h     ← PC 프로토콜 처리, 버튼 상태머신
+├── inc/
+│   ├── config.h        ← 핀 정의, 상수, mcuBuf 구조체 (전체 공통 헤더)
+│   ├── function.h      ← 실린더/LED/센서 인터페이스
+│   ├── gpio.h          ← GPIO 초기화 인터페이스
+│   ├── misc.h          ← LED 제어, 74HC573 래치 인터페이스
+│   ├── uart.h          ← UART 인터페이스
+│   ├── timer.h         ← 타이머 인터페이스
+│   ├── adc.h           ← ADC 인터페이스
+│   └── buzzer.h        ← 부저 음계/알람 인터페이스
+├── src/
+│   ├── function.c      ← 핵심 기능 (스위치, LED, 실린더, 제품감지, 위치센서)
+│   ├── gpio.c          ← PortA~L DDR/PORT 초기화
+│   ├── misc.c          ← LED 제어, 74HC573 래치 출력/입력
+│   ├── uart.c          ← UART1 (115200bps, 8N1)
+│   ├── timer.c         ← Timer0~5 설정
+│   ├── adc.c           ← ADC 초기화/읽기 (현재 미사용, 확장용)
+│   └── buzzer.c        ← 부저 음계 테이블, 알람 패턴
+└── Debug/              ← 빌드 출력 (.hex, .elf, .map, .lss)
+```
+
+---
+
+## 핵심 구조체 & 전역 변수
+
+### mcuBuf (config.h)
+```c
+typedef struct {
+    struct { uint8_t status; } Tester;       // IDLE(0), START(1), STOP(2), RESULT(3), ERROR(99)
+    struct { uint8_t status, sot, eot, ts_flag, te_flag; } Signal;
+    struct { uint8_t set; float gain[1]; float offset[1]; } Cal;
+} mcuBuf;
+extern volatile mcuBuf m_McuInfo;
+```
+
+### 테스터 상태값
+| 상태 | 값 | 설명 |
+|------|---|------|
+| TESTER_STATUS_IDLE | 0 | 대기 (제품 감지 대기, LED 순차 점멸) |
+| TESTER_STATUS_START | 1 | 테스트 진행 중 (실린더 ON, LED 교대 점멸) |
+| TESTER_STATUS_STOP | 2 | 정지 요청 (실린더 OFF → IDLE 복귀) |
+| TESTER_STATUS_RESULT | 3 | 결과 표시 (OK/NG LED, 제품 제거 대기) |
+| TESTER_STATUS_ERROR | 99 | 에러 (실린더 타임아웃 등) |
+
+---
+
+## 프로그램 흐름
+
+```
+전원 ON
+  ↓
+main() → Mcu_Initialize()     : GPIO, Timer, UART 초기화
+       → Hardware_Initialize() : IDLE 상태, 부저, LED, 실린더 OFF
+       → Send_To_Pc_Protocol() : FW 버전을 PC에 전송
+       → sei()                 : 전역 인터럽트 활성화
+  ↓
+while(1) 메인 루프 (1ms 주기)
+  ├─ ERROR   → 대기 (아무것도 안함)
+  ├─ RESULT  → 제품 제거 감지 시 해당 CH LED OFF, 4CH 모두 비면 → IDLE
+  ├─ STOP    → Cylinder_Set(OFF) → IDLE
+  └─ IDLE/START
+       ├─ 100ms 주기: Button_Run() (START/STOP 버튼)
+       └─ UART 수신 시: Cmd_Run(cmd, item, data)
+```
+
+---
+
+## PC 통신 프로토콜 (UART1, 115200bps)
+
+### 패킷 구조
+```
+[I][T][M][LEN_H][LEN_L][CMD][ITEM][DATA...][CRC]
+```
+- 헤더: `'I'`, `'T'`, `'M'` (3바이트)
+- LEN: CMD+ITEM+DATA 길이 (2바이트, Big Endian)
+- CRC: (CMD+ITEM+DATA 합계) XOR 0x55
+
+### 명령 체계
+| CMD | ITEM | 방향 | 기능 |
+|-----|------|------|------|
+| 0x00 | 0x00 | ← Tester→PC | FW 버전 응답 |
+| 0x01 | 0x00 | ↔ | 테스터 초기화 |
+| 0x01 | 0x01 | → PC→Tester | 테스트 시작 (실린더 ON) |
+| 0x01 | 0x02 | → PC→Tester | 테스트 정지 |
+| 0x01 | 0x11 | ← Tester→PC | 버튼으로 시작 알림 |
+| 0x01 | 0x12 | ← Tester→PC | 버튼으로 정지 알림 |
+| 0x11 | 0x01 | → PC→Tester | 제품 감지 요청 → 4CH 상태 응답 |
+| 0x11 | 0x02 | → PC→Tester | 결과 표시 (ch1~ch4 OK/NG) |
+| 0x11 | 0x03 | → PC→Tester | 릴레이 제어 |
+| 0x11 | 0x04 | → PC→Tester | VCC ON/OFF |
+| 0x11 | 0x05 | → PC→Tester | DPDM ON/OFF |
+
+---
+
+## 하드웨어 I/O 매핑
+
+### 74HC573 래치 출력 (16ch, 2개 래치)
+| 출력 CH | 용도 |
+|---------|------|
+| 1~4 | 결과 LED OK (CH1~CH4) |
+| 5~8 | 결과 LED NG (CH1~CH4) |
+| 9, 10 | Jig 실린더 (OFF/ON) |
+| 11 | Press 실린더 |
+| 12, 13 | USB 실린더 |
+| 14~16 | (Pin 실린더 등, 현재 비활성) |
+
+### 74HC573 래치 입력 (24ch, 3개 래치)
+| 입력 CH | 용도 |
+|---------|------|
+| 1, 2 | START 버튼 (둘 다 LOW = START) |
+| 3 | STOP 버튼 (LOW = STOP) |
+| 4~7 | 제품 감지 CH1~CH4 (LOW = 감지됨) |
+| 8, 9 | Jig 실린더 위치 센서 (READY/TEST) |
+| 10, 11 | Press 실린더 위치 센서 |
+| 12~15 | USB 실린더 위치 센서 |
+| 16~19 | Pin 실린더 위치 센서 (현재 주석) |
+
+### GPIO 직접 제어
+| 핀 | 용도 |
+|----|------|
+| PortB.5 | BOARD_STATUS LED |
+| PortG.5 | MCU_STATUS LED |
+| PortB.6/7 | 부저 (HIGH/PWM) |
+| PortA[0:7] | 74HC573 출력 데이터 버스 |
+| PortE[0:7] | 74HC573 입력 데이터 버스 |
+| PortC.0/1 | 출력 래치 LE 1/2 |
+| PortJ.0/1/2 | 입력 래치 LE 1/2/3 |
+| PortJ.4/5/6 | 입력 래치 OE 1/2/3 |
+
+---
+
+## 실린더 제어 시퀀스
+
+### ON 순서: Jig → Press → USB
+### OFF 순서: USB → Press → Jig
+
+각 실린더는:
+1. Timer2 (1ms) 카운트 시작
+2. 실린더 SET → 위치 센서 CHECK_POS_TEST 대기
+3. 타임아웃 시 TESTER_STATUS_ERROR
+4. 정상 도달 시 500ms 딜레이 후 다음
+
+| 실린더 | 타임아웃 |
+|--------|---------|
+| Jig | 5000ms |
+| Press | 5000ms |
+| USB | 3000ms |
+| Pin | 5000ms (비활성) |
+
+---
+
+## 버튼 상태머신 (Button_Run)
+
+```
+BTN_STAND_BY → (START 감지) → BTN_START → (릴리즈) → PC에 START 전송 → BTN_STAND_BY
+             → (STOP 감지)  → BTN_STOP  → (15회 연속) → 에러부저, 실린더OFF → BTN_RESET
+BTN_RESET    → (버튼 릴리즈) → BTN_STAND_BY
+```
+- START 조건: Input1=LOW, Input2=LOW, Input3=HIGH
+- STOP 조건: Input3=LOW
+- STOP은 15회(약 1.5초) 연속 눌러야 동작
+
+---
+
+## ISR (인터럽트 서비스 루틴)
+
+| ISR | 주기 | 역할 |
+|-----|------|------|
+| USART1_RX_vect | 수신 시 | UART 바이트 수신, CRC 검증 후 m_uart1.receive = ON |
+| TIMER3_COMPA_vect | 100ms | flag_100ms 설정, 상태별 LED 제어, UART 타임아웃 |
+| TIMER2_COMPA_vect | 1ms | 실린더 타임아웃 카운터 (Timer2_count++) |
+| TIMER1 | 가변 | 부저 PWM 출력 |
+
+---
+
+## 부저 알람 패턴
+
+| 함수 | 용도 | 패턴 |
+|------|------|------|
+| Buzzer_Power_On_Alternate() | 전원 ON | DO-MI-SOL-DO-MI-SI (6옥타브) |
+| Buzzer_Start() | 테스트 시작 | MI-SOL-DO↑ |
+| Buzzer_End() | 테스트 종료 | DO↑-SOL-MI-DO |
+| Buzzer_Error() | 에러 | DO↑ 짧게 2회 |
+| Buzzer_Success() | 성공 | DO↑ 4회 반복 |
+
+---
+
+## 코딩 컨벤션 & 주의사항
+
+1. **AVR 레지스터 직접 접근**: BYTE_BITFIELD 매크로로 비트 단위 제어 (`PortB.bit5 = HIGH`)
+2. **74HC573 래치**: 출력은 `Latch_Set()`, 입력은 `Latch_In_Set()` → `Latch_In_Read()`
+3. **_delay_ms() 사용**: 블로킹 딜레이 (인터럽트 내에서는 사용 금지)
+4. **volatile 변수**: ISR과 공유하는 변수는 반드시 volatile 선언
+5. **Pin_Cylinder**: 현재 비활성 (주석 처리), `Pin_Position_Check()`는 반환값 없는 버그 있음
+6. **USB_Position_Check()**: 일부 경로에서 반환값 누락 가능성 있음
+7. **CRC_KEY**: 0x55 (XOR 체크)
+8. **상수 규칙**: ON=1, OFF=0, HIGH=1, LOW=0

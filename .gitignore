@@ -1,0 +1,7 @@
+# Build output
+Debug/
+
+# Atmel Studio
+*.atsuo
+*.atsln.cache
+.atmelstart/
