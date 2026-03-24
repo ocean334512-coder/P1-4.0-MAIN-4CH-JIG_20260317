@@ -120,7 +120,14 @@ void Cmd_Tester_Signal(uint8_t item, uint8_t *data)
 		case TESTER_INIT:
 		{
 			Send_To_Pc_Protocol(cmd, item, 0, NULL);
-		}break;
+		}break;6+3
+		
+		
+		
+		
+		
+		
+		
 		case PC_TESTER_START: // CMD 01, ITEM 01
 		{
 			m_McuInfo.Tester.status = TESTER_STATUS_START;
